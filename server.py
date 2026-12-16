@@ -10,6 +10,7 @@ from flask import Flask, jsonify, make_response, request
 
 import pace
 import store
+from api_v1 import bp as api_v1_bp
 
 TEMPLATE = Path(__file__).parent / "templates" / "dashboard.html"
 SET_COLOR = "#2a7fff"
@@ -146,6 +147,7 @@ def _log_activity_or_set():
 
 def create_app() -> Flask:
     app = Flask(__name__)
+    app.register_blueprint(api_v1_bp)
 
     def _page():
         resp = make_response(TEMPLATE.read_text(encoding="utf-8"))
