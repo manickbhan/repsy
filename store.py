@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import fcntl
+import functools
 import json
 import os
 import tempfile
+import threading
 import uuid
-from datetime import date, datetime, timedelta
+from contextlib import contextmanager
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 DATA_DIR = Path(os.environ.get("REPSY_HOME", Path.home() / ".repsy"))
@@ -110,24 +114,98 @@ DEFAULT_CONFIG = {
 }
 
 
+_lock_state = threading.local()
+_thread_lock = threading.RLock()
+
+
+@contextmanager
+def _locked():
+    """Serialize read-modify-write cycles across threads and processes.
+
+    Holds an exclusive flock on DATA_DIR/.lock. Re-entrant within a thread, so a
+    locked function may call another locked function or _read's quarantine path."""
+    depth = getattr(_lock_state, "depth", 0)
+    if depth:
+        _lock_state.depth = depth + 1
+        try:
+            yield
+        finally:
+            _lock_state.depth -= 1
+        return
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with _thread_lock, open(DATA_DIR / ".lock", "a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        _lock_state.depth = 1
+        try:
+            yield
+        finally:
+            _lock_state.depth = 0
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _serialized(fn):
+    """Run a load+save function while holding the storage lock."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _locked():
+            return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(str(directory), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _atomic_write(path: Path, payload: dict) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(DATA_DIR), suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _fsync_dir(DATA_DIR)
         os.replace(tmp, path)
+        _fsync_dir(DATA_DIR)
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
+
+
+def _quarantine(path: Path) -> None:
+    """Move a corrupt file aside so a later save cannot overwrite the user's history."""
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    dest = path.with_name(f"{path.name}.corrupt-{stamp}")
+    n = 1
+    while dest.exists():
+        dest = path.with_name(f"{path.name}.corrupt-{stamp}-{n}")
+        n += 1
+    os.replace(path, dest)
 
 
 def _read(path: Path, default: dict) -> dict:
     try:
         with open(path, encoding="utf-8") as fh:
             return json.load(fh)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return dict(default) if isinstance(default, dict) else default
+    except FileNotFoundError:
+        pass
+    except ValueError:  # JSONDecodeError / UnicodeDecodeError
+        # Re-check under the lock: a writer may have replaced the file since we read it.
+        with _locked():
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    return json.load(fh)
+            except FileNotFoundError:
+                pass
+            except ValueError:
+                _quarantine(path)
+    return dict(default) if isinstance(default, dict) else default
 
 
 def load_config() -> dict:
@@ -136,7 +214,9 @@ def load_config() -> dict:
     if not cfg.get("activities"):
         cfg["activities"] = ACTIVITY_TYPES
     if not CONFIG_PATH.exists():
-        _atomic_write(CONFIG_PATH, cfg)
+        with _locked():
+            if not CONFIG_PATH.exists():
+                _atomic_write(CONFIG_PATH, cfg)
     return cfg
 
 
@@ -207,6 +287,7 @@ def save_state(state: dict) -> None:
     _atomic_write(STATE_PATH, state)
 
 
+@_serialized
 def add_set(exercise_key: str, label: str | None = None, emoji: str = "") -> dict:
     log = load_log()
     log.setdefault("sets", []).append(
@@ -263,6 +344,7 @@ def _blank(value) -> bool:
     return value is None or (isinstance(value, str) and not value.strip())
 
 
+@_serialized
 def add_activity(key: str, minutes=None, puffs=None, note: str | None = None, at=None) -> dict:
     """Log an activity. Minutes and puffs fall back to config defaults. Notes are not stored.
 
@@ -316,6 +398,7 @@ def add_activity(key: str, minutes=None, puffs=None, note: str | None = None, at
     return log
 
 
+@_serialized
 def undo_last_today() -> dict:
     log = load_log()
     sets = log.get("sets", [])
@@ -328,6 +411,7 @@ def undo_last_today() -> dict:
     return log
 
 
+@_serialized
 def undo_last_activity_today() -> dict:
     """Remove the most recent activity dated today, or backdated (logged) today."""
     log = load_log()
@@ -451,6 +535,7 @@ def _amount(value):
 _MISSING = object()
 
 
+@_serialized
 def add_dose(name: str, amount=_MISSING, unit=None, note=None, at=None) -> dict:
     """Log a peptide/medication dose. Omitted amount uses the protocol default
     (may be unknown/None); an explicit null/blank amount records the dose as unknown."""
@@ -486,6 +571,7 @@ def add_dose(name: str, amount=_MISSING, unit=None, note=None, at=None) -> dict:
     return entry
 
 
+@_serialized
 def undo_last_dose(entry_id: str | None = None):
     """Remove a dose by id, else the most recently logged dose (logged or dated today)."""
     log = load_log()
@@ -586,6 +672,7 @@ def _grams(value):
     return int(value) if value.is_integer() else round(value, 1)
 
 
+@_serialized
 def add_protein(grams=None, note=None, at=None, source=None) -> dict:
     """Log protein. grams may be omitted/null if unknown (then a note or source is required)."""
     when = parse_at(at)
@@ -612,6 +699,7 @@ def add_protein(grams=None, note=None, at=None, source=None) -> dict:
     return entry
 
 
+@_serialized
 def undo_last_protein(entry_id: str | None = None):
     log = load_log()
     items = log.setdefault("protein", [])
@@ -672,6 +760,7 @@ def _as_optional_bool(value, field: str):
     raise ValueError(f"{field} must be true or false")
 
 
+@_serialized
 def add_morning_stack(meditation=None, morning_pages=None, at=None, note=None) -> dict:
     """Upsert today's (or `at` day's) morning stack. Pass bools for meditation /
     morning_pages; None leaves an existing field unchanged. At least one flag
@@ -720,6 +809,7 @@ def add_morning_stack(meditation=None, morning_pages=None, at=None, note=None) -
     return existing
 
 
+@_serialized
 def undo_morning_stack(entry_id: str | None = None, at=None):
     """Remove a morning-stack entry by id, else the entry for `at`'s day (or today)."""
     log = load_log()
