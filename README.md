@@ -47,6 +47,13 @@ python transfer.py import ~/Desktop/repsy-profile.json
 
 Repsy is a personal tracking tool, not medical advice.
 
+## Integrations
+
+Repsy exposes a small local JSON API at `http://127.0.0.1:8842/api/v1` so other
+apps, such as Infinitary, can read today's status and log an entry. It only
+accepts loopback connections and can require a bearer token via
+`REPSY_API_TOKEN`. See [docs/api.md](docs/api.md).
+
 ## Remove it
 
 ```bash
